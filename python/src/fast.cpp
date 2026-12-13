@@ -462,7 +462,8 @@ void init_fast(nb::module_& parent_module) {
          const std::string& header,
          bool ensure_row_contiguous,
          bool atomic_outputs,
-         const nb::object& compile_options) {
+         const nb::object& compile_options,
+         const std::optional<std::vector<std::string>>& texture_names) {
         auto kernel = mx::fast::metal_kernel(
             name,
             input_names,
@@ -471,7 +472,8 @@ void init_fast(nb::module_& parent_module) {
             header,
             ensure_row_contiguous,
             atomic_outputs,
-            parse_compile_options(compile_options));
+            parse_compile_options(compile_options),
+            texture_names.value_or(std::vector<std::string>{}));
         return nb::cpp_function(
             PyCustomKernelFunction(std::move(kernel), "[metal_kernel]"),
             nb::kw_only(),
@@ -516,6 +518,7 @@ void init_fast(nb::module_& parent_module) {
       "ensure_row_contiguous"_a = true,
       "atomic_outputs"_a = false,
       "compile_options"_a = nb::none(),
+      "texture_names"_a = nb::none(),
       R"pbdoc(
       A jit-compiled custom Metal kernel defined from a source string.
 
@@ -542,6 +545,10 @@ void init_fast(nb::module_& parent_module) {
            * ``"math_mode"``: The Metal math mode: ``"safe"``, ``"relaxed"``,
              or ``"fast"``. ``"safe"`` preserves IEEE behavior for special
              values such as ``exp(-inf) == 0``. Default: ``"safe"``.
+        texture_names (List[str], optional): Subset of ``input_names`` to bind
+           as read-only 2D Metal textures (``texture2d<T, access::read>``)
+           with shapes ``(H, W)`` or ``(H, W, C)`` where ``C`` is ``2`` or ``4``.
+           Default: ``None``.
 
       Returns:
         Callable ``metal_kernel``.

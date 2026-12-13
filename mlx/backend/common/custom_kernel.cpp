@@ -1,5 +1,6 @@
 // Copyright © 2024 Apple Inc.
 
+#include <algorithm>
 #include <fmt/format.h>
 #include <iostream>
 #include <sstream>
@@ -17,6 +18,57 @@ namespace {
 
 // Inputs with fewer elements are passed in the constant address space
 constexpr int max_constant_array_size = 8;
+constexpr int max_texture_2d_dim = 16384;
+
+const char* get_texture_sample_type(Dtype dt) {
+  switch (dt) {
+    case float16:
+      return "half";
+    case float32:
+      return "float";
+    case uint8:
+    case uint16:
+    case uint32:
+      return "uint";
+    case int8:
+    case int16:
+    case int32:
+      return "int";
+    default:
+      throw std::invalid_argument(
+          fmt::format(
+              "[metal_kernel] Unsupported 2D texture dtype `{}`. Supported "
+              "dtypes: float16, float32, uint8, uint16, uint32, int8, int16, "
+              "int32.",
+              get_type_string(dt)));
+  }
+}
+
+void validate_texture_input(const std::string& name, const array& arr) {
+  bool shape_ok = arr.ndim() == 2 ||
+      (arr.ndim() == 3 && (arr.shape(2) == 2 || arr.shape(2) == 4));
+  if (!shape_ok) {
+    throw std::invalid_argument(
+        fmt::format(
+            "[metal_kernel] Texture input `{}` must have shape (H, W) or "
+            "(H, W, C) with C in {{2, 4}}, got ndim={}.",
+            name,
+            arr.ndim()));
+  }
+  int h = arr.shape(0);
+  int w = arr.shape(1);
+  if (h < 1 || h > max_texture_2d_dim || w < 1 || w > max_texture_2d_dim) {
+    throw std::invalid_argument(
+        fmt::format(
+            "[metal_kernel] Texture input `{}` height ({}) and width ({}) "
+            "must be in [1, {}].",
+            name,
+            h,
+            w,
+            max_texture_2d_dim));
+  }
+  (void)get_texture_sample_type(arr.dtype());
+}
 
 Stream resolve_metal_kernel_stream(StreamOrDevice s) {
   if (metal::is_available()) {
@@ -61,6 +113,7 @@ std::string write_signature(
     const std::vector<std::pair<std::string, TemplateArg>>& template_args,
     const std::vector<std::string>& attributes,
     const std::vector<std::tuple<bool, bool, bool>>& shape_infos,
+    const std::vector<int>& texture_inputs,
     bool atomic_outputs) {
   std::string kernel_source;
   kernel_source.reserve(header.size() + source.size() + 16384);
@@ -93,45 +146,57 @@ std::string write_signature(
   kernel_source += func_name;
   kernel_source += "(\n";
 
-  int index = 0;
+  int buf_index = 0;
+  int tex_index = 0;
   // Add inputs
   for (int i = 0; i < inputs.size(); ++i) {
     const auto& name = input_names[i];
     const auto& arr = inputs[i];
-    auto dtype = get_type_string(arr.dtype());
-    std::string location =
-        arr.size() < max_constant_array_size ? "constant" : "device";
-    std::string ref = arr.ndim() == 0 ? "&" : "*";
-    kernel_source += "  const ";
-    kernel_source += location;
-    kernel_source += " ";
-    kernel_source += dtype;
-    kernel_source += ref;
-    kernel_source += " ";
-    kernel_source += name;
-    kernel_source += " [[buffer(";
-    kernel_source += std::to_string(index);
-    kernel_source += ")]],\n";
-    index++;
+    if (!texture_inputs.empty() && texture_inputs[i] != 0) {
+      kernel_source += "  texture2d<";
+      kernel_source += get_texture_sample_type(arr.dtype());
+      kernel_source += ", access::read> ";
+      kernel_source += name;
+      kernel_source += " [[texture(";
+      kernel_source += std::to_string(tex_index);
+      kernel_source += ")]],\n";
+      tex_index++;
+    } else {
+      auto dtype = get_type_string(arr.dtype());
+      std::string location =
+          arr.size() < max_constant_array_size ? "constant" : "device";
+      std::string ref = arr.ndim() == 0 ? "&" : "*";
+      kernel_source += "  const ";
+      kernel_source += location;
+      kernel_source += " ";
+      kernel_source += dtype;
+      kernel_source += ref;
+      kernel_source += " ";
+      kernel_source += name;
+      kernel_source += " [[buffer(";
+      kernel_source += std::to_string(buf_index);
+      kernel_source += ")]],\n";
+      buf_index++;
+    }
     // Add input shape, strides and ndim if present in the source
     if (arr.ndim() > 0) {
       if (std::get<0>(shape_infos[i])) {
         kernel_source +=
             ("  const constant int* " + name + "_shape [[buffer(" +
-             std::to_string(index) + ")]],\n");
-        index++;
+             std::to_string(buf_index) + ")]],\n");
+        buf_index++;
       }
       if (std::get<1>(shape_infos[i])) {
         kernel_source +=
             ("  const constant int64_t* " + name + "_strides [[buffer(" +
-             std::to_string(index) + ")]],\n");
-        index++;
+             std::to_string(buf_index) + ")]],\n");
+        buf_index++;
       }
       if (std::get<2>(shape_infos[i])) {
         kernel_source +=
             ("  const constant int& " + name + "_ndim [[buffer(" +
-             std::to_string(index) + ")]],\n");
-        index++;
+             std::to_string(buf_index) + ")]],\n");
+        buf_index++;
       }
     }
   }
@@ -151,26 +216,23 @@ std::string write_signature(
     kernel_source += "* ";
     kernel_source += name;
     kernel_source += " [[buffer(";
-    kernel_source += std::to_string(index);
+    kernel_source += std::to_string(buf_index);
     kernel_source += ")]]";
-    if (index < inputs.size() + output_names.size() - 1 ||
-        attributes.size() > 0) {
+    if (i + 1 < output_names.size() || !attributes.empty()) {
       kernel_source += ",\n";
     } else {
       kernel_source += ") {\n";
     }
-    index++;
+    buf_index++;
   }
 
-  index = 0;
-  for (const auto& attr : attributes) {
-    kernel_source += attr;
-    if (index < attributes.size() - 1) {
+  for (size_t attr_idx = 0; attr_idx < attributes.size(); ++attr_idx) {
+    kernel_source += attributes[attr_idx];
+    if (attr_idx + 1 < attributes.size()) {
       kernel_source += ",\n";
     } else {
       kernel_source += ") {\n";
     }
-    index++;
   }
   kernel_source += source;
   kernel_source += "\n}\n";
@@ -239,10 +301,25 @@ CustomKernelFunction metal_kernel(
     const std::string& header /* = "" */,
     bool ensure_row_contiguous /* = true */,
     bool atomic_outputs /* = false */,
-    const CompileOptions& compile_options /* = {} */) {
+    const CompileOptions& compile_options /* = {} */,
+    const std::vector<std::string>& texture_names /* = {} */) {
   if (output_names.empty()) {
     throw std::invalid_argument(
         "[metal_kernel] Must specify at least one output.");
+  }
+  std::vector<int> texture_inputs;
+  if (!texture_names.empty()) {
+    texture_inputs.assign(input_names.size(), 0);
+    for (const auto& tname : texture_names) {
+      auto it = std::find(input_names.begin(), input_names.end(), tname);
+      if (it == input_names.end()) {
+        throw std::invalid_argument(
+            fmt::format(
+                "[metal_kernel] Texture input `{}` is not in `input_names`.",
+                tname));
+      }
+      texture_inputs[std::distance(input_names.begin(), it)] = 1;
+    }
   }
   std::vector<std::tuple<bool, bool, bool>> shape_infos;
   for (auto& n : input_names) {
@@ -285,7 +362,8 @@ CustomKernelFunction metal_kernel(
   return [=,
           cache = std::make_shared<GeneratedSourceCache>(),
           shape_infos = std::move(shape_infos),
-          attributes = std::move(attributes)](
+          attributes = std::move(attributes),
+          texture_inputs = std::move(texture_inputs)](
              const std::vector<array>& inputs,
              const std::vector<Shape>& output_shapes,
              const std::vector<Dtype>& output_dtypes,
@@ -317,10 +395,14 @@ CustomKernelFunction metal_kernel(
     // The generated source depends on the dtypes of the inputs and outputs
     // and on how each input is passed (see `write_signature`). Include them
     // in the kernel name so that a given name always maps to the same source.
-    for (const auto& arr : inputs) {
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      const auto& arr = inputs[i];
       kernel_name += "_";
       kernel_name += get_type_string(arr.dtype());
-      if (arr.ndim() == 0) {
+      if (!texture_inputs.empty() && texture_inputs[i] != 0) {
+        validate_texture_input(input_names[i], arr);
+        kernel_name += "t2d";
+      } else if (arr.ndim() == 0) {
         kernel_name += "s";
       } else if (arr.size() < max_constant_array_size) {
         kernel_name += "c";
@@ -343,6 +425,7 @@ CustomKernelFunction metal_kernel(
           template_args,
           attributes,
           shape_infos,
+          texture_inputs,
           atomic_outputs);
 
       if (!template_args.empty()) {
@@ -381,7 +464,8 @@ CustomKernelFunction metal_kernel(
             std::vector<ScalarArg>{},
             false,
             0,
-            compile_options.serialize()),
+            compile_options.serialize(),
+            texture_inputs),
         std::move(inputs));
   };
 }

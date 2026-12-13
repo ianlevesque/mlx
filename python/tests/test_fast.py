@@ -1621,6 +1621,132 @@ class TestFast(mlx_tests.MLXTestCase):
         self.assertEqual(vmap_out.shape, (4, 8))
         self.assertTrue(mx.allclose(vmap_out, mx.full((4, 8), 2.0)))
 
+    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
+    def test_custom_metal_kernel_texture2d(self):
+        lut_1ch = mx.arange(256 * 256, dtype=mx.uint32).astype(mx.float16) * 1e-4
+        lut_1ch = lut_1ch.reshape(256, 256)
+        mx.eval(lut_1ch)
+
+        idx = mx.array([0, 257, 4099, 65535, 12345, 54321, 511, 32768], dtype=mx.uint32)
+        kernel_1ch = mx.fast.metal_kernel(
+            name="tex_lut_1ch",
+            input_names=["idx", "lut"],
+            output_names=["out"],
+            texture_names=["lut"],
+            source="""
+                uint i = thread_position_in_grid.x;
+                uint cw = idx[i];
+                out[i] = float(lut.read(uint2(cw & 0xFFu, cw >> 8)).x);
+            """,
+        )
+
+        def run_1ch(indices, table):
+            return kernel_1ch(
+                inputs=[indices, table],
+                output_shapes=[indices.shape],
+                output_dtypes=[mx.float32],
+                grid=(indices.size, 1, 1),
+                threadgroup=(indices.size, 1, 1),
+            )[0]
+
+        out = run_1ch(idx, lut_1ch)
+        expected = lut_1ch.reshape(-1)[idx].astype(mx.float32)
+        self.assertTrue(mx.array_equal(out, expected))
+
+        # Verify mx.compile compatibility
+        compiled_fn = mx.compile(run_1ch)
+        self.assertTrue(mx.array_equal(compiled_fn(idx, lut_1ch), expected))
+
+        # Verify live GPU output with unaligned width (17x13) and transposed view
+        live_tex = (mx.arange(13 * 17, dtype=mx.float32).reshape(13, 17) + 1.5).astype(
+            mx.float16
+        )
+        q_yx = mx.array([[0, 0], [5, 16], [12, 16], [7, 9]], dtype=mx.uint32)
+        kernel_yx = mx.fast.metal_kernel(
+            name="tex_live_yx",
+            input_names=["yx", "tex"],
+            output_names=["out"],
+            texture_names=["tex"],
+            ensure_row_contiguous=False,
+            source="""
+                uint i = thread_position_in_grid.x;
+                uint y = yx[i * 2];
+                uint x = yx[i * 2 + 1];
+                out[i] = tex.read(uint2(x, y)).x;
+            """,
+        )
+        (out_live,) = kernel_yx(
+            inputs=[q_yx, live_tex],
+            output_shapes=[(4,)],
+            output_dtypes=[mx.float16],
+            grid=(4, 1, 1),
+            threadgroup=(4, 1, 1),
+        )
+        expected_live = mx.array(
+            [live_tex[0, 0].item(), live_tex[5, 16].item(), live_tex[12, 16].item(), live_tex[7, 9].item()],
+            dtype=mx.float16,
+        )
+        self.assertTrue(mx.array_equal(out_live, expected_live))
+
+        # Transposed non-contiguous view (17x13)
+        transposed_tex = mx.transpose(live_tex)
+        q_yx_t = mx.array([[0, 0], [16, 5], [16, 12], [9, 7]], dtype=mx.uint32)
+        (out_t,) = kernel_yx(
+            inputs=[q_yx_t, transposed_tex],
+            output_shapes=[(4,)],
+            output_dtypes=[mx.float16],
+            grid=(4, 1, 1),
+            threadgroup=(4, 1, 1),
+        )
+        self.assertTrue(mx.array_equal(out_t, expected_live))
+
+        # Multi-channel RG16Float (H, W, 2)
+        lut_2ch = mx.stack([lut_1ch, -lut_1ch], axis=-1)
+        kernel_2ch = mx.fast.metal_kernel(
+            name="tex_lut_2ch",
+            input_names=["idx", "lut"],
+            output_names=["out"],
+            texture_names=["lut"],
+            source="""
+                uint i = thread_position_in_grid.x;
+                uint cw = idx[i];
+                half2 v = lut.read(uint2(cw & 0xFFu, cw >> 8)).xy;
+                out[i * 2] = float(v.x);
+                out[i * 2 + 1] = float(v.y);
+            """,
+        )
+        (out_2ch,) = kernel_2ch(
+            inputs=[idx, lut_2ch],
+            output_shapes=[(idx.size, 2)],
+            output_dtypes=[mx.float32],
+            grid=(idx.size, 1, 1),
+            threadgroup=(idx.size, 1, 1),
+        )
+        expected_2ch = mx.stack([expected, -expected], axis=-1)
+        self.assertTrue(mx.array_equal(out_2ch, expected_2ch))
+
+        # Aligned zero-copy dynamic buffer write -> texture read -> buffer op in one encoder
+        base_aligned = mx.arange(16 * 64, dtype=mx.float16).reshape(16, 64)
+        delta_aligned = mx.full((16, 64), 3.0, dtype=mx.float16)
+        mx.eval(base_aligned, delta_aligned)
+        q_aligned = mx.array([[0, 0], [3, 19], [11, 63], [15, 42]], dtype=mx.uint32)
+        dyn_aligned = base_aligned + delta_aligned
+        (out_aligned,) = kernel_yx(
+            inputs=[q_aligned, dyn_aligned],
+            output_shapes=[(4,)],
+            output_dtypes=[mx.float16],
+            grid=(4, 1, 1),
+            threadgroup=(4, 1, 1),
+        )
+        chained_buf = (out_aligned.astype(mx.float32) * 2.0) + 1.0
+        mx.eval(chained_buf)
+        expected_aligned = (
+            mx.array([3.0, float(3 * 64 + 19 + 3), float(11 * 64 + 63 + 3), float(15 * 64 + 42 + 3)])
+            * 2.0
+            + 1.0
+        )
+        self.assertTrue(mx.array_equal(chained_buf, expected_aligned))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()

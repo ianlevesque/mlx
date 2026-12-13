@@ -311,6 +311,7 @@ size_t get_cache_memory() {
   return metal::allocator().get_cache_memory();
 }
 void clear_cache() {
+  metal::device(mlx::core::Device::gpu).clear_texture_cache();
   return metal::allocator().clear_cache();
 }
 

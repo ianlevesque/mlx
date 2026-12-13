@@ -380,6 +380,7 @@ CommandEncoder::~CommandEncoder() {
     }
   }
   auto pool = new_scoped_memory_pool();
+  textures_.clear();
   buffer_.reset();
   queue_.reset();
 }
@@ -410,10 +411,41 @@ void CommandEncoder::set_input_array(
 
   auto r_buf = static_cast<MTL::Resource*>(const_cast<void*>(a.buffer().ptr()));
   next_inputs_.insert(r_buf);
-  needs_barrier_ =
-      needs_barrier_ | (prev_outputs_.find(r_buf) != prev_outputs_.end());
+  next_texture_inputs_.insert(r_buf);
+  bool hit = (prev_outputs_.find(r_buf) != prev_outputs_.end());
+  needs_barrier_ = needs_barrier_ | hit;
+  needs_texture_barrier_ = needs_texture_barrier_ | hit;
   auto a_buf = static_cast<const MTL::Buffer*>(a.buffer().ptr());
   get_command_encoder()->setBuffer(a_buf, a.offset() + offset, idx);
+}
+
+void CommandEncoder::set_input_texture(
+    const array& a,
+    int idx,
+    MTL::PixelFormat pixel_format,
+    size_t width,
+    size_t height,
+    size_t bytes_per_row) {
+  if (all_inputs_.insert(a.buffer().ptr()).second) {
+    buffer_sizes_ += a.data_size();
+  }
+#ifndef NDEBUG
+  if (a.data_shared_ptr()->is_owned()) {
+    registered_data_ptrs_.push_back(a.buffer().raw_ptr());
+  }
+#endif
+
+  auto r_buf = static_cast<MTL::Resource*>(const_cast<void*>(a.buffer().ptr()));
+  next_inputs_.insert(r_buf);
+  next_texture_inputs_.insert(r_buf);
+  bool hit = (prev_outputs_.find(r_buf) != prev_outputs_.end());
+  needs_barrier_ = needs_barrier_ | hit;
+  needs_texture_barrier_ = needs_texture_barrier_ | hit;
+
+  auto tex = device_.get_or_create_texture(
+      a, width, height, bytes_per_row, pixel_format);
+  textures_.push_back(tex);
+  get_command_encoder()->setTexture(tex.get(), static_cast<NS::UInteger>(idx));
 }
 
 void CommandEncoder::set_output_array(
@@ -440,6 +472,8 @@ void CommandEncoder::register_output_array(const array& a) {
     next_outputs_.insert(buf);
     needs_barrier_ =
         needs_barrier_ | (prev_inputs_.find(buf) != prev_inputs_.end());
+    needs_texture_barrier_ = needs_texture_barrier_ |
+        (prev_texture_inputs_.find(buf) != prev_texture_inputs_.end());
   }
 }
 
@@ -456,16 +490,25 @@ void CommandEncoder::add_temporaries(std::vector<array> arrays) {
 
 void CommandEncoder::maybeInsertBarrier() {
   if (needs_barrier_) {
-    get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
+    MTL::BarrierScope scope = needs_texture_barrier_
+        ? static_cast<MTL::BarrierScope>(
+              MTL::BarrierScopeBuffers | MTL::BarrierScopeTextures)
+        : MTL::BarrierScopeBuffers;
+    get_command_encoder()->memoryBarrier(scope);
     needs_barrier_ = false;
+    needs_texture_barrier_ = false;
     // Preserve the hash tables' buckets for reuse across barrier epochs.
     prev_inputs_.swap(next_inputs_);
+    prev_texture_inputs_.swap(next_texture_inputs_);
     prev_outputs_.swap(next_outputs_);
   } else {
     prev_inputs_.insert(next_inputs_.begin(), next_inputs_.end());
+    prev_texture_inputs_.insert(
+        next_texture_inputs_.begin(), next_texture_inputs_.end());
     prev_outputs_.insert(next_outputs_.begin(), next_outputs_.end());
   }
   next_inputs_.clear();
+  next_texture_inputs_.clear();
   next_outputs_.clear();
 }
 
@@ -486,7 +529,11 @@ void CommandEncoder::dispatch_threads(
 }
 
 void CommandEncoder::barrier() {
-  get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
+  MTL::BarrierScope scope = textures_.empty()
+      ? MTL::BarrierScopeBuffers
+      : static_cast<MTL::BarrierScope>(
+            MTL::BarrierScopeBuffers | MTL::BarrierScopeTextures);
+  get_command_encoder()->memoryBarrier(scope);
 }
 
 void CommandEncoder::end_encoding(bool wait_in_flight) {
@@ -515,6 +562,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   struct Done {
     NS::SharedPtr<MTL::Fence> fence;
     std::vector<array> temporaries;
+    std::vector<NS::SharedPtr<MTL::Texture>> textures;
     SmallUnorderedSet<const void*> all_outputs;
     // Fences waited on, kept until completion so they are not released early.
     SmallUnorderedSet<NS::SharedPtr<MTL::Fence>, 0> waiting_on;
@@ -561,14 +609,18 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   encoder_->updateFence(fence_.get());
   done->fence = std::move(fence_);
   done->temporaries = std::move(temporaries_);
+  done->textures = std::move(textures_);
   done->all_outputs = std::move(all_outputs_);
 
   encoder_->endEncoding();
   encoder_.reset();
   needs_barrier_ = false;
+  needs_texture_barrier_ = false;
   concurrent_ = false;
   prev_inputs_.clear();
   next_inputs_.clear();
+  prev_texture_inputs_.clear();
+  next_texture_inputs_.clear();
   prev_outputs_.clear();
   next_outputs_.clear();
   concurrent_outputs_.clear();
@@ -765,7 +817,102 @@ Device::Device() : device_(load_device()), residency_sets_(device_.get()) {
   }
 }
 
-Device::~Device() = default;
+Device::~Device() {
+  clear_texture_cache();
+}
+
+NS::SharedPtr<MTL::Texture> Device::get_or_create_texture(
+    const array& a,
+    size_t width,
+    size_t height,
+    size_t bytes_per_row,
+    MTL::PixelFormat pixel_format) {
+  auto pool = new_scoped_memory_pool();
+  const auto& data = a.data_shared_ptr();
+  const void* buf_ptr = a.buffer().ptr();
+  int64_t offset = a.offset();
+
+  std::vector<NS::SharedPtr<MTL::Texture>> garbage;
+  if (data) {
+    std::lock_guard<std::mutex> lk(texture_cache_mtx_);
+    size_t dst = 0;
+    NS::SharedPtr<MTL::Texture> found;
+    for (size_t i = 0; i < texture_cache_.size(); ++i) {
+      auto& entry = texture_cache_[i];
+      auto locked = entry.weak_data.lock();
+      if (!locked) {
+        garbage.push_back(std::move(entry.texture));
+        continue;
+      }
+      if (!found && locked.get() == data.get() && entry.buf_ptr == buf_ptr &&
+          entry.offset == offset && entry.width == width &&
+          entry.height == height && entry.bytes_per_row == bytes_per_row &&
+          entry.pixel_format == pixel_format) {
+        entry.last_use = ++texture_cache_clock_;
+        found = entry.texture;
+      }
+      if (dst != i) {
+        texture_cache_[dst] = std::move(entry);
+      }
+      ++dst;
+    }
+    texture_cache_.resize(dst);
+    if (found) {
+      return found;
+    }
+  }
+
+  auto* desc = MTL::TextureDescriptor::texture2DDescriptor(
+      pixel_format,
+      static_cast<NS::UInteger>(width),
+      static_cast<NS::UInteger>(height),
+      /*mipmapped=*/false);
+  desc->setStorageMode(MTL::StorageModeShared);
+  desc->setUsage(MTL::TextureUsageShaderRead);
+  auto* a_buf = static_cast<MTL::Buffer*>(const_cast<void*>(buf_ptr));
+  auto tex = NS::TransferPtr(a_buf->newTexture(
+      desc,
+      static_cast<NS::UInteger>(offset),
+      static_cast<NS::UInteger>(bytes_per_row)));
+  if (!tex) {
+    throw std::runtime_error(
+        "[metal::Device] Failed to create buffer-backed 2D texture.");
+  }
+
+  if (data) {
+    std::lock_guard<std::mutex> lk(texture_cache_mtx_);
+    if (texture_cache_.size() >= kMaxCachedTextures) {
+      size_t victim = 0;
+      for (size_t i = 1; i < texture_cache_.size(); ++i) {
+        if (texture_cache_[i].last_use < texture_cache_[victim].last_use) {
+          victim = i;
+        }
+      }
+      garbage.push_back(std::move(texture_cache_[victim].texture));
+      texture_cache_.erase(texture_cache_.begin() + victim);
+    }
+    texture_cache_.push_back(CachedTextureEntry{
+        std::weak_ptr<allocator::Data>(data),
+        buf_ptr,
+        offset,
+        width,
+        height,
+        bytes_per_row,
+        pixel_format,
+        tex,
+        ++texture_cache_clock_});
+  }
+  return tex;
+}
+
+void Device::clear_texture_cache() {
+  auto pool = new_scoped_memory_pool();
+  std::vector<CachedTextureEntry> garbage;
+  {
+    std::lock_guard<std::mutex> lk(texture_cache_mtx_);
+    garbage.swap(texture_cache_);
+  }
+}
 
 MTL::Library* Device::get_library(
     const std::string& name,

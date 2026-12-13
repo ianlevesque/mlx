@@ -104,7 +104,8 @@ MLX_API CustomKernelFunction metal_kernel(
     const std::string& header = "",
     bool ensure_row_contiguous = true,
     bool atomic_outputs = false,
-    const CompileOptions& compile_options = {});
+    const CompileOptions& compile_options = {},
+    const std::vector<std::string>& texture_names = {});
 
 /** Creates a callable for a custom CUDA kernel. */
 MLX_API CustomKernelFunction cuda_kernel(

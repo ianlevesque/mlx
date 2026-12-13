@@ -3,10 +3,13 @@
 #pragma once
 
 #include <Metal/Metal.hpp>
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <vector>
 
 #include "mlx/array.h"
 #include "mlx/backend/common/custom_kernel.h"
@@ -47,6 +50,13 @@ class MLX_API CommandEncoder {
 
   void set_buffer(const MTL::Buffer* buf, int idx, int64_t offset = 0);
   void set_input_array(const array& a, int idx, int64_t offset = 0);
+  void set_input_texture(
+      const array& a,
+      int idx,
+      MTL::PixelFormat pixel_format,
+      size_t width,
+      size_t height,
+      size_t bytes_per_row);
   void set_output_array(array& a, int idx, int64_t offset = 0);
   void register_output_array(const array& a);
 
@@ -141,11 +151,15 @@ class MLX_API CommandEncoder {
   NS::SharedPtr<MTL::ComputeCommandEncoder> encoder_;
   NS::SharedPtr<MTL::Fence> fence_;
   bool needs_barrier_{false};
+  bool needs_texture_barrier_{false};
   bool concurrent_{false};
   std::vector<array> temporaries_;
+  std::vector<NS::SharedPtr<MTL::Texture>> textures_;
   SmallUnorderedSet<MTL::Resource*> prev_inputs_;
+  SmallUnorderedSet<MTL::Resource*> prev_texture_inputs_;
   SmallUnorderedSet<MTL::Resource*> prev_outputs_;
   SmallUnorderedSet<MTL::Resource*> next_inputs_;
+  SmallUnorderedSet<MTL::Resource*> next_texture_inputs_;
   SmallUnorderedSet<MTL::Resource*> next_outputs_;
   SmallUnorderedSet<MTL::Resource*> concurrent_outputs_;
   SmallUnorderedSet<const void*> all_inputs_;
@@ -214,6 +228,15 @@ class MLX_API Device {
     return residency_sets_;
   }
 
+  NS::SharedPtr<MTL::Texture> get_or_create_texture(
+      const array& a,
+      size_t width,
+      size_t height,
+      size_t bytes_per_row,
+      MTL::PixelFormat pixel_format);
+
+  void clear_texture_cache();
+
  private:
   NS::SharedPtr<MTL::Library> build_library_(
       const std::string& source_string,
@@ -261,6 +284,22 @@ class MLX_API Device {
   int arch_gen_;
   int max_ops_per_buffer_;
   int max_mb_per_buffer_;
+
+  struct CachedTextureEntry {
+    std::weak_ptr<allocator::Data> weak_data;
+    const void* buf_ptr;
+    int64_t offset;
+    size_t width;
+    size_t height;
+    size_t bytes_per_row;
+    MTL::PixelFormat pixel_format;
+    NS::SharedPtr<MTL::Texture> texture;
+    uint64_t last_use;
+  };
+  static constexpr size_t kMaxCachedTextures = 32;
+  std::mutex texture_cache_mtx_;
+  std::vector<CachedTextureEntry> texture_cache_;
+  uint64_t texture_cache_clock_{0};
 };
 
 MLX_API Device& device(mlx::core::Device);
