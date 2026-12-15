@@ -53,6 +53,10 @@ class MeshImpl {
     // Our own data is copied to a staging buffer to ensure we can reduce it in
     // the output when needed.
 
+    if (size <= 0) {
+      return;
+    }
+
     auto [sz, buffer_size] =
         select_buffer(static_cast<size_t>(size) * sizeof(T), /*scatter=*/false);
     int64_t N = buffer_size / sizeof(T);
@@ -64,6 +68,53 @@ class MeshImpl {
       return wire_length(
           sz, static_cast<size_t>(elems) * sizeof(T), buffer_size);
     };
+
+    // Total number of chunks
+    int64_t total_chunks = (total + N - 1) / N;
+
+    // 2-rank single-chunk fast path: skip local_staging and output seed copy,
+    // reducing directly from disjoint RDMA send/recv buffers while preserving
+    // deterministic rank-0-then-rank-1 order.
+    if (size_ == 2 && total_chunks == 1) {
+      size_t actual_b = static_cast<size_t>(total) * sizeof(T);
+      size_t wire_b = wire_for(total);
+      int peer = 1 - rank_;
+      post_recv_all(sz, 0, wire_b);
+      T* send_buf = send_buffer(sz, 0).begin<T>();
+      copy_padded(
+          reinterpret_cast<char*>(send_buf),
+          reinterpret_cast<const char*>(in),
+          actual_b,
+          wire_b);
+      post_send_all(sz, 0, wire_b);
+
+      int in_flight = 2;
+      bool recv_done = false;
+      while (!recv_done) {
+        ibv_wc wc[2];
+        int n = poll(connections_, 2, wc);
+        for (int i = 0; i < n; i++) {
+          in_flight--;
+          if ((wc[i].wr_id >> 16) == RECV_WR) {
+            recv_done = true;
+          }
+        }
+      }
+
+      const T* recv_buf = recv_buffer(sz, 0, peer).begin<T>();
+      if (rank_ == 0) {
+        reduce_op(send_buf, recv_buf, out, static_cast<size_t>(total));
+      } else {
+        reduce_op(recv_buf, send_buf, out, static_cast<size_t>(total));
+      }
+
+      while (in_flight > 0) {
+        ibv_wc wc[2];
+        int n = poll(connections_, 2, wc);
+        in_flight -= n;
+      }
+      return;
+    }
 
     // A helper for convenient access to the staging buffer.
     auto local_staging = [&](int buff) -> T* {
@@ -77,9 +128,6 @@ class MeshImpl {
     int recv_end[MESH_MAX_PEERS] = {0};
     int reduce_chunk = 0;
     int reduce_rank = 0;
-
-    // Total number of chunks
-    int64_t total_chunks = (total + N - 1) / N;
 
     // Prefill the pipeline
     int buff = 0;
@@ -604,6 +652,11 @@ class MeshImpl {
  private:
   static size_t wire_length(int sz, size_t actual_bytes, size_t buf_size) {
     if (sz < BUFFER_SIZES) {
+      if (supports_large_rdma_buffers() && actual_bytes > 0) {
+        size_t aligned =
+            (actual_bytes + WIDE_WIRE_ALIGN - 1) & ~(WIDE_WIRE_ALIGN - 1);
+        return std::min(buf_size, std::max<size_t>(WIDE_WIRE_ALIGN, aligned));
+      }
       return buf_size;
     }
     return (actual_bytes + WIDE_WIRE_ALIGN - 1) & ~(WIDE_WIRE_ALIGN - 1);

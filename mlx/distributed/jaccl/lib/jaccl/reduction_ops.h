@@ -118,7 +118,8 @@ native_bf16_sum(const void* input, void* output, size_t N) {
   auto in = reinterpret_cast<const __bf16*>(input);
   auto out = reinterpret_cast<__bf16*>(output);
   for (size_t i = 0; i < N; i++) {
-    out[i] = out[i] + in[i];
+    out[i] = static_cast<__bf16>(
+        static_cast<float>(out[i]) + static_cast<float>(in[i]));
   }
 }
 
@@ -146,7 +147,8 @@ native_bf16_sum(const void* a, const void* b, void* output, size_t N) {
   auto pb = reinterpret_cast<const __bf16* __restrict>(b);
   auto out = reinterpret_cast<__bf16* __restrict>(output);
   for (size_t i = 0; i < N; i++) {
-    out[i] = pa[i] + pb[i];
+    out[i] = static_cast<__bf16>(
+        static_cast<float>(pa[i]) + static_cast<float>(pb[i]));
   }
 }
 

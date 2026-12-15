@@ -2,12 +2,16 @@
 
 #include "mlx/distributed/jaccl/jaccl.h"
 #include "mlx/backend/cpu/encoder.h"
+#include "mlx/backend/metal/distributed.h"
+#include "mlx/backend/metal/metal.h"
 #include "mlx/distributed/distributed_impl.h"
 #include "mlx/dtype_utils.h"
 
 #include <jaccl/group.h>
 #include <jaccl/jaccl.h>
 
+#include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <sstream>
 
@@ -67,6 +71,15 @@ class JACCLGroup : public GroupImpl {
       : group_(std::move(group)) {}
 
   Stream communication_stream(StreamOrDevice s) override {
+    const char* env = std::getenv("MLX_JACCL_GPU_PIPELINE");
+    bool gpu_pipeline =
+        (env == nullptr || std::strcmp(env, "0") != 0) && metal::is_available();
+    if (gpu_pipeline) {
+      auto st = to_stream(s);
+      if (st.device == Device::gpu) {
+        return st;
+      }
+    }
     return to_stream(s, Device::cpu);
   }
 
@@ -83,6 +96,15 @@ class JACCLGroup : public GroupImpl {
     auto out_ptr = output.data<char>();
     size_t n_bytes = input.nbytes();
     int dtype = dtype_to_jaccl_dtype(output.dtype());
+    if (stream.device == Device::gpu) {
+      metal::enqueue_rdma_op(
+          stream,
+          {input, output},
+          [in_ptr, out_ptr, n_bytes, dtype, this]() {
+            group_->all_sum(in_ptr, out_ptr, n_bytes, dtype);
+          });
+      return;
+    }
     auto& encoder = cpu::get_command_encoder(stream);
     encoder.set_input_array(input);
     encoder.set_output_array(output);
@@ -96,6 +118,15 @@ class JACCLGroup : public GroupImpl {
     auto out_ptr = output.data<char>();
     size_t n_bytes = input.nbytes();
     int dtype = dtype_to_jaccl_dtype(output.dtype());
+    if (stream.device == Device::gpu) {
+      metal::enqueue_rdma_op(
+          stream,
+          {input, output},
+          [in_ptr, out_ptr, n_bytes, dtype, this]() {
+            group_->all_max(in_ptr, out_ptr, n_bytes, dtype);
+          });
+      return;
+    }
     auto& encoder = cpu::get_command_encoder(stream);
     encoder.set_input_array(input);
     encoder.set_output_array(output);
@@ -109,6 +140,15 @@ class JACCLGroup : public GroupImpl {
     auto out_ptr = output.data<char>();
     size_t n_bytes = input.nbytes();
     int dtype = dtype_to_jaccl_dtype(output.dtype());
+    if (stream.device == Device::gpu) {
+      metal::enqueue_rdma_op(
+          stream,
+          {input, output},
+          [in_ptr, out_ptr, n_bytes, dtype, this]() {
+            group_->all_min(in_ptr, out_ptr, n_bytes, dtype);
+          });
+      return;
+    }
     auto& encoder = cpu::get_command_encoder(stream);
     encoder.set_input_array(input);
     encoder.set_output_array(output);
@@ -121,6 +161,15 @@ class JACCLGroup : public GroupImpl {
     auto in_ptr = input.data<char>();
     auto out_ptr = output.data<char>();
     size_t n_bytes = input.nbytes();
+    if (stream.device == Device::gpu) {
+      metal::enqueue_rdma_op(
+          stream,
+          {input, output},
+          [in_ptr, out_ptr, n_bytes, this]() {
+            group_->all_gather(in_ptr, out_ptr, n_bytes);
+          });
+      return;
+    }
     auto& encoder = cpu::get_command_encoder(stream);
     encoder.set_input_array(input);
     encoder.set_output_array(output);
@@ -132,6 +181,13 @@ class JACCLGroup : public GroupImpl {
   void send(const array& input, int dst, Stream stream) override {
     auto data = input.data<char>();
     size_t n_bytes = input.nbytes();
+    if (stream.device == Device::gpu) {
+      metal::enqueue_rdma_op(
+          stream,
+          {input},
+          [data, n_bytes, dst, this]() { group_->send(data, n_bytes, dst); });
+      return;
+    }
     auto& encoder = cpu::get_command_encoder(stream);
     encoder.set_input_array(input);
     encoder.dispatch(
@@ -141,6 +197,13 @@ class JACCLGroup : public GroupImpl {
   void recv(array& out, int src, Stream stream) override {
     auto data = out.data<char>();
     size_t n_bytes = out.nbytes();
+    if (stream.device == Device::gpu) {
+      metal::enqueue_rdma_op(
+          stream,
+          {out},
+          [data, n_bytes, src, this]() { group_->recv(data, n_bytes, src); });
+      return;
+    }
     auto& encoder = cpu::get_command_encoder(stream);
     encoder.set_output_array(out);
     encoder.dispatch(
@@ -152,6 +215,15 @@ class JACCLGroup : public GroupImpl {
     auto out_ptr = output.data<char>();
     size_t n_bytes = output.nbytes();
     int dtype = dtype_to_jaccl_dtype(output.dtype());
+    if (stream.device == Device::gpu) {
+      metal::enqueue_rdma_op(
+          stream,
+          {input, output},
+          [in_ptr, out_ptr, n_bytes, dtype, this]() {
+            group_->sum_scatter(in_ptr, out_ptr, n_bytes, dtype);
+          });
+      return;
+    }
     auto& encoder = cpu::get_command_encoder(stream);
     encoder.set_input_array(input);
     encoder.set_output_array(output);

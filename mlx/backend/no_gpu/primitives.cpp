@@ -1,6 +1,7 @@
 // Copyright © 2023-2026 Apple Inc.
 
 #include "mlx/primitives.h"
+#include "mlx/backend/metal/distributed.h"
 #include "mlx/distributed/primitives.h"
 #include "mlx/fast_primitives.h"
 
@@ -217,5 +218,15 @@ NO_GPU_MULTI(Send)
 NO_GPU_MULTI(Recv)
 NO_GPU_MULTI(ReduceScatter)
 } // namespace distributed
+
+namespace metal {
+void enqueue_rdma_op(
+    Stream,
+    std::vector<array>,
+    std::function<void()>) {
+  throw std::runtime_error(
+      "[metal::enqueue_rdma_op] Cannot run without Metal backend.");
+}
+} // namespace metal
 
 } // namespace mlx::core
