@@ -13,9 +13,9 @@
 constexpr int MESH_MAX_PEERS = 8;
 constexpr int MESH_PIPELINE = 2;
 constexpr int64_t MAX_BUFFER_SIZE = FRAME_SIZE * (1 << (BUFFER_SIZES - 1));
-constexpr size_t MESH_MULTI_WIRE_MIN_BYTES = 512 * 1024;
+constexpr size_t MESH_MULTI_WIRE_MIN_BYTES = 256 * 1024;
 constexpr size_t WIDE_BUFFER_SIZE = 1920 * 1024;
-constexpr size_t WIDE_MIN_BYTES = 16 * 1024 * 1024;
+constexpr size_t WIDE_MIN_BYTES = MAX_BUFFER_SIZE + 1;
 constexpr size_t TB5_MAX_POSTED_RECV_BYTES = 4 * 1024 * 1024;
 constexpr size_t WIDE_WIRE_ALIGN = 64;
 

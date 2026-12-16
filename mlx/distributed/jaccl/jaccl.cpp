@@ -4,6 +4,7 @@
 #include "mlx/backend/cpu/encoder.h"
 #include "mlx/backend/metal/distributed.h"
 #include "mlx/backend/metal/metal.h"
+#include "mlx/config.h"
 #include "mlx/distributed/distributed_impl.h"
 #include "mlx/dtype_utils.h"
 
@@ -72,9 +73,10 @@ class JACCLGroup : public GroupImpl {
 
   Stream communication_stream(StreamOrDevice s) override {
     const char* env = std::getenv("MLX_JACCL_GPU_PIPELINE");
-    bool gpu_pipeline =
-        (env == nullptr || std::strcmp(env, "0") != 0) && metal::is_available();
-    if (gpu_pipeline) {
+    bool gpu_pipeline = (env != nullptr && *env != '\0')
+        ? (std::strcmp(env, "0") != 0)
+        : !config::get("MLX_METAL_FAST_SYNCH", 0);
+    if (gpu_pipeline && metal::is_available()) {
       auto st = to_stream(s);
       if (st.device == Device::gpu) {
         return st;

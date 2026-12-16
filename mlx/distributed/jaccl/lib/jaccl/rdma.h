@@ -51,9 +51,10 @@ inline bool supports_large_rdma_buffers() {
 
 inline std::pair<int, int64_t> buffer_size_from_message(int64_t msg) {
   if (supports_large_rdma_buffers()) {
-    // Fit latency-bound small payloads (<= 128 KiB, e.g. 10 KiB decode and
-    // 60 KiB DSpark tokens) into a single buffer slot to avoid 2-chunk stalls.
-    if (msg <= 128 * 1024) {
+    // Fit latency-bound small/medium payloads (<= 512 KiB) into a single
+    // preallocated buffer slot to avoid 2-chunk stalls.
+    constexpr int64_t kMaxSmallBuf = FRAME_SIZE * (1 << (BUFFER_SIZES - 1));
+    if (msg <= kMaxSmallBuf) {
       for (int k = 0; k < BUFFER_SIZES; k++) {
         int64_t sz = FRAME_SIZE * (1 << k);
         if (sz >= msg) {
