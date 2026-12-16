@@ -2825,7 +2825,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
     def test_gather_qmm_sorted_sparse_experts_mxfp4(self):
         dtype = mx.bfloat16 if (mx.default_device() == mx.gpu) else mx.float32
         mx.random.seed(0)
-        for E, B in ((32, 64), (384, 72)):
+        for E, B in ((64, 192), (384, 192)):
             with self.subTest(E=E, B=B):
                 N, K = 64, 128
                 w = (mx.random.normal((E, N, K)) * 0.1).astype(dtype)

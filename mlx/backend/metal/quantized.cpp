@@ -2728,7 +2728,7 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   //
   // TODO: Tune 16 and 4 here a bit better.
   if (M == 1 && B >= 16 && right_sorted_ == true &&
-      (B / E >= 4 || (metal::is_nax_available() && B >= 64))) {
+      (B / E >= 4 || (metal::is_nax_available() && B >= 192))) {
     gather_qmm_rhs(
         x,
         w,
