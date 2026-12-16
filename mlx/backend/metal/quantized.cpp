@@ -90,7 +90,7 @@ inline int get_qmv_batch_limit(int D, int O, metal::Device& d) {
   auto arch_size = d.get_architecture().back();
   auto arch_gen = d.get_architecture_gen();
   if (arch_gen >= 17 && arch_size == 'd') {
-    return 9;
+    return 8;
   } else if (arch_gen >= 17) {
     if (D <= 2048 && O <= 2048) {
       return 33;
