@@ -2822,6 +2822,54 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     self.assertLess(float(max_error.item()), 5e-2)
                     del y_q, max_error
 
+    def test_gather_qmm_sorted_sparse_experts_mxfp4(self):
+        dtype = mx.bfloat16 if (mx.default_device() == mx.gpu) else mx.float32
+        mx.random.seed(0)
+        for E, B in ((32, 64), (384, 72)):
+            with self.subTest(E=E, B=B):
+                N, K = 64, 128
+                w = (mx.random.normal((E, N, K)) * 0.1).astype(dtype)
+                wq, s = mx.quantize(w, mode="mxfp4")
+                w_hat = mx.dequantize(wq, s, mode="mxfp4")
+                x = (mx.random.normal((B, 1, K)) * 0.1).astype(dtype)
+                indices = mx.sort(mx.random.randint(0, E, (B,)).astype(mx.uint32))
+                y_ref = mx.gather_mm(
+                    x.astype(mx.float32),
+                    mx.swapaxes(w_hat, -1, -2).astype(mx.float32),
+                    rhs_indices=indices,
+                    sorted_indices=True,
+                )
+                y_sorted = mx.gather_qmm(
+                    x,
+                    wq,
+                    s,
+                    rhs_indices=indices,
+                    transpose=True,
+                    group_size=32,
+                    bits=4,
+                    mode="mxfp4",
+                    sorted_indices=True,
+                )
+                y_unsorted = mx.gather_qmm(
+                    x,
+                    wq,
+                    s,
+                    rhs_indices=indices,
+                    transpose=True,
+                    group_size=32,
+                    bits=4,
+                    mode="mxfp4",
+                    sorted_indices=False,
+                )
+                self.assertLess(
+                    float((y_sorted.astype(mx.float32) - y_ref).abs().max().item()),
+                    5e-2,
+                )
+                self.assertLess(
+                    float((y_sorted.astype(mx.float32) - y_unsorted.astype(mx.float32)).abs().max().item()),
+                    5e-2,
+                )
+
     @unittest.skipIf(mx.cuda.is_available(), "Not implemented for CUDA")
     def test_gather_qmm_sorted_sliced_weight(self):
         E, R, D, N = 8, 64, 256, 64
