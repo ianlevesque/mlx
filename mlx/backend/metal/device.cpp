@@ -353,7 +353,11 @@ CommandEncoder::CommandEncoder(
     ResidencySets& residency_sets)
     : device_(d), residency_sets_(residency_sets) {
   auto pool = new_scoped_memory_pool();
-  queue_ = NS::TransferPtr(device_.mtl_device()->newCommandQueue());
+  // Larger command-buffer slot budget prevents implicit queue starvation with deeper task pipelines.
+  queue_ = NS::TransferPtr(device_.mtl_device()->newCommandQueue(512));
+  if (!queue_) {
+    queue_ = NS::TransferPtr(device_.mtl_device()->newCommandQueue());
+  }
   if (!queue_) {
     throw std::runtime_error(
         "[metal::CommandEncoder] Failed to make new command queue.");

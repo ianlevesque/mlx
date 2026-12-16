@@ -38,6 +38,7 @@ enum CachedConfig {
   MLX_MAX_OPS_PER_BUFFER,
   MLX_MAX_MB_PER_BUFFER,
   MLX_ENABLE_TF32,
+  MLX_MAX_ACTIVE_TASKS,
   NUM_CACHED_CONFIGS,
 };
 MLX_API int get_cached(CachedConfig key, const char* name, int default_val);

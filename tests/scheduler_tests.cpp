@@ -6,6 +6,7 @@
 #include <chrono>
 #include <thread>
 
+#include "mlx/config.h"
 #include "mlx/mlx.h"
 #include "mlx/scheduler.h"
 
@@ -348,6 +349,7 @@ TEST_CASE("test wait for capacity blocks until a task completes") {
   }
   std::atomic<bool> returned{false};
   std::thread waiter([&returned] {
+    auto cfg = config::scoped_update({{"MLX_MAX_ACTIVE_TASKS", 10}});
     scheduler::wait_for_capacity({});
     returned = true;
   });
@@ -357,6 +359,18 @@ TEST_CASE("test wait for capacity blocks until a task completes") {
   waiter.join();
   CHECK(returned);
   for (int i = 0; i < 10; ++i) {
+    scheduler::notify_task_completion(s);
+  }
+}
+
+TEST_CASE("test default max active tasks allows deeper pipeline") {
+  auto s = default_stream(default_device());
+  synchronize(s);
+  for (int i = 0; i < 11; ++i) {
+    scheduler::notify_new_task(s);
+  }
+  scheduler::wait_for_capacity({});
+  for (int i = 0; i < 11; ++i) {
     scheduler::notify_task_completion(s);
   }
 }

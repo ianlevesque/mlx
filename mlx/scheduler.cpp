@@ -12,7 +12,11 @@
 
 namespace mlx::core {
 
-static constexpr int MAX_ACTIVE_TASKS = 10;
+static int max_active_tasks() {
+  int val = config::get_cached(
+      config::MLX_MAX_ACTIVE_TASKS, "MLX_MAX_ACTIVE_TASKS", 192);
+  return val > 0 ? val : 192;
+}
 
 void synchronize(Stream s) {
   if (s.device == mlx::core::Device::cpu) {
@@ -96,7 +100,7 @@ struct StreamThread {
 
 void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
   int n = n_active_tasks_.load();
-  if (n <= MAX_ACTIVE_TASKS && !(n > 0 && allocator::over_memory_limit())) {
+  if (n <= max_active_tasks() && !(n > 0 && allocator::over_memory_limit())) {
     return;
   }
   // Commit any open streams

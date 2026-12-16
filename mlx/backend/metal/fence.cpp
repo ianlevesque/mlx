@@ -22,7 +22,8 @@ struct FenceImpl {
       event = std::make_unique<Event>(stream);
     } else {
       fence.emplace(allocator::malloc(sizeof(uint32_t)));
-      cpu_value()[0] = 0;
+      cpu_ptr_ = static_cast<std::atomic_uint*>(buffer()->contents());
+      cpu_ptr_->store(0, std::memory_order_relaxed);
     }
   }
 
@@ -30,13 +31,14 @@ struct FenceImpl {
   uint32_t count{0};
   std::optional<allocator::Data> fence;
   std::unique_ptr<Event> event;
+  std::atomic_uint* cpu_ptr_{nullptr};
 
   MTL::Buffer* buffer() {
     return static_cast<MTL::Buffer*>(fence->buffer().ptr());
   }
 
   std::atomic_uint* cpu_value() {
-    return static_cast<std::atomic_uint*>(buffer()->contents());
+    return cpu_ptr_;
   }
 };
 
@@ -57,7 +59,11 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
   if (stream.device == Device::cpu) {
     scheduler::enqueue(stream, [fence_ = fence_, value]() mutable {
       auto& f = *static_cast<FenceImpl*>(fence_.get());
-      while (f.cpu_value()[0] < value) {
+      auto* ptr = f.cpu_value();
+      while (ptr->load(std::memory_order_acquire) < value) {
+#if defined(__aarch64__) || defined(__arm64__)
+        __builtin_arm_yield();
+#endif
       }
     });
     return;
@@ -98,7 +104,7 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
   if (stream.device == Device::cpu) {
     scheduler::enqueue(stream, [fence_ = fence_, count = f.count]() mutable {
       auto& f = *static_cast<FenceImpl*>(fence_.get());
-      f.cpu_value()[0] = count;
+      f.cpu_value()->store(count, std::memory_order_release);
     });
     return f.count;
   }
