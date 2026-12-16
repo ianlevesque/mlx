@@ -520,6 +520,31 @@ void CommandEncoder::dispatch_threadgroups(
   get_command_encoder()->dispatchThreadgroups(grid_dims, group_dims);
 }
 
+void CommandEncoder::dispatch_threadgroups(
+    const array& indirect_buffer,
+    int64_t indirect_offset,
+    MTL::Size group_dims) {
+  if (all_inputs_.insert(indirect_buffer.buffer().ptr()).second) {
+    buffer_sizes_ += indirect_buffer.data_size();
+  }
+#ifndef NDEBUG
+  if (indirect_buffer.data_shared_ptr()->is_owned()) {
+    registered_data_ptrs_.push_back(indirect_buffer.buffer().raw_ptr());
+  }
+#endif
+  auto r_buf = static_cast<MTL::Resource*>(
+      const_cast<void*>(indirect_buffer.buffer().ptr()));
+  next_inputs_.insert(r_buf);
+  needs_barrier_ = needs_barrier_ | (prev_outputs_.find(r_buf) != prev_outputs_.end());
+  maybeInsertBarrier();
+  buffer_ops_++;
+  auto a_buf = static_cast<const MTL::Buffer*>(indirect_buffer.buffer().ptr());
+  get_command_encoder()->dispatchThreadgroups(
+      a_buf,
+      static_cast<NS::UInteger>(indirect_buffer.offset() + indirect_offset),
+      group_dims);
+}
+
 void CommandEncoder::dispatch_threads(
     MTL::Size grid_dims,
     MTL::Size group_dims) {
