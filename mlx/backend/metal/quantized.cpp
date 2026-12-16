@@ -89,7 +89,9 @@ inline array ensure_row_contiguous_matrix(
 inline int get_qmv_batch_limit(int D, int O, metal::Device& d) {
   auto arch_size = d.get_architecture().back();
   auto arch_gen = d.get_architecture_gen();
-  if (arch_gen >= 17 && arch_size != 'd') {
+  if (arch_gen >= 17 && arch_size == 'd') {
+    return 9;
+  } else if (arch_gen >= 17) {
     if (D <= 2048 && O <= 2048) {
       return 33;
     } else if (D <= 4096 && O <= 4096) {
@@ -566,7 +568,7 @@ void qmv_wide(
   // vecs_per_tg is the per-threadgroup input-vector tile. Each tile re-reads
   // the weights, and the affine kernel keeps every streamed vector in
   // registers, so use one tile up to the widest tile that still fits.
-  int tile_cap = mode == "affine" ? 8 : 5;
+  int tile_cap = 8;
   int n_tiles = (M + tile_cap - 1) / tile_cap;
   int vecs_per_tg = (M + n_tiles - 1) / n_tiles;
 
@@ -692,6 +694,10 @@ inline bool use_qmv_mma(
     }
   } else { // fp quantization
     if (nax) {
+      if (ultra) {
+        return (M > 8) && (env::enable_tf32() || x.dtype() != float32) &&
+            (N >= 4096) && (K >= 4096) && (N % 32 == 0);
+      }
       // Below 2048, nvfp4 with few rows is faster on qmv_wide, which runs for
       // M < 8 or M * N < 16384.
       bool nvfp4_wide = (mode == QuantizationMode::Nvfp4) &&
@@ -1517,10 +1523,11 @@ bool use_qmm_nax_splitk(const array& x, int M, int N, int K, int group_size) {
        (K % 64 != 0) || (K % group_size != 0))) {
     return false;
   }
-  // A two-way K split must fit within 256 threadgroups.
+  // A two-way K split must fit within max_cap threadgroups.
   int bm = (M <= 32) ? 32 : 64;
   int tiles = (N / 64) * ceildiv(M, bm);
-  return (tiles * 2 <= 256) && (K % (2 * std::max(64, group_size)) == 0);
+  int max_cap = std::max(256, 6 * metal::gpu_core_count());
+  return (tiles * 2 <= max_cap) && (K % (2 * std::max(64, group_size)) == 0);
 }
 
 // K partitions for the NAX split-K launch over 64 x 64 output tiles.
@@ -1529,8 +1536,9 @@ int qmm_nax_k_partitions(int M, int N, int K, int group_size) {
   int k_align = std::max(64, group_size);
   int max_tgs = 256; // fallback
   if (int cores = metal::gpu_core_count(); cores > 0) {
-    // About 6 threadgroups per GPU core, more for long K, at most 256.
-    max_tgs = std::min(256, 6 * cores * std::max(K, 2048) / 2048);
+    // About 6 threadgroups per GPU core, more for long K, capped by max_cap.
+    int cap = std::max(256, 6 * cores);
+    max_tgs = std::min(cap, 6 * cores * std::max(K, 2048) / 2048);
   }
   int split_k = 1;
   // Double up to 4 while the grid stays within max_tgs threadgroups and every
