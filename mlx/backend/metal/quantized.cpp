@@ -1698,7 +1698,9 @@ void qmm_splitk_nax(
   compute_encoder.set_bytes(split_k, 2);
   compute_encoder.set_bytes(split_k_partition_stride, 3);
   compute_encoder.set_bytes(N, 4);
-  compute_encoder.dispatch_threads(MTL::Size(N, M, 1), get_block_dims(N, M, 1));
+  MTL::Size accum_group_dims(
+      std::min(N, 256), std::max(1, std::min(M, 4)), 1);
+  compute_encoder.dispatch_threads(MTL::Size(N, M, 1), accum_group_dims);
 }
 
 void qmm_splitk(
@@ -1848,7 +1850,9 @@ void qmm_splitk(
   compute_encoder.set_bytes(split_k, 2);
   compute_encoder.set_bytes(split_k_partition_stride, 3);
   compute_encoder.set_bytes(N, 4);
-  compute_encoder.dispatch_threads(MTL::Size(N, M, 1), get_block_dims(N, M, 1));
+  MTL::Size accum_group_dims(
+      std::min(N, 256), std::max(1, std::min(M, 4)), 1);
+  compute_encoder.dispatch_threads(MTL::Size(N, M, 1), accum_group_dims);
 }
 
 void gather_qmm(

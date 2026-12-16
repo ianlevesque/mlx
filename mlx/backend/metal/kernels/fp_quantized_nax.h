@@ -636,7 +636,7 @@ METAL_FUNC void fp_qmm_t_nax_staged_impl(
   if (rows == SM) {
     Dtile.store(y, N);
   } else {
-    Dtile.store_safe(y, N, short2(BN, rows));
+    Dtile.store_rows(y, N, short(rows));
   }
 }
 
