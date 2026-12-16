@@ -704,7 +704,8 @@ inline bool use_qmv_mma(
     if (nax) {
       if (ultra) {
         return (env::enable_tf32() || x.dtype() != float32) &&
-            (N >= 4096) && (K >= 1280) && (N % 32 == 0);
+            (N >= 4096) && (K >= 4096 || (K >= 1280 && M <= 9)) &&
+            (N % 32 == 0);
       }
       // Below 2048, nvfp4 with few rows is faster on qmv_wide, which runs for
       // M < 8 or M * N < 16384.
