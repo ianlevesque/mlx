@@ -28,11 +28,15 @@ auto get_quantized_kernel_wrapped(
     int group_size,
     int bits,
     Args... args) {
-  std::string template_def;
-  std::string fname = ((mode == "affine") ? "affine_" : "fp_") + func;
-  template_def = get_template_definition(
-      name, fname, type, group_size, bits, std::forward<Args>(args)...);
-  return get_quantized_kernel(d, name, template_def, mode);
+  return get_quantized_kernel(
+      d,
+      name,
+      [&]() {
+        std::string fname = ((mode == "affine") ? "affine_" : "fp_") + func;
+        return get_template_definition(
+            name, fname, type, group_size, bits, std::forward<Args>(args)...);
+      },
+      mode);
 }
 
 template <typename... Args>
@@ -45,11 +49,15 @@ auto get_qmm_nax_kernel_wrapped(
     int group_size,
     int bits,
     Args... args) {
-  std::string template_def;
-  std::string fname = ((mode == "affine") ? "affine_" : "fp_") + func;
-  template_def = get_template_definition(
-      name, fname, type, group_size, bits, std::forward<Args>(args)...);
-  return get_qmm_nax_kernel(d, name, template_def, mode);
+  return get_qmm_nax_kernel(
+      d,
+      name,
+      [&]() {
+        std::string fname = ((mode == "affine") ? "affine_" : "fp_") + func;
+        return get_template_definition(
+            name, fname, type, group_size, bits, std::forward<Args>(args)...);
+      },
+      mode);
 }
 
 inline array
@@ -695,8 +703,8 @@ inline bool use_qmv_mma(
   } else { // fp quantization
     if (nax) {
       if (ultra) {
-        return (M > 8) && (env::enable_tf32() || x.dtype() != float32) &&
-            (N >= 4096) && (K >= 4096) && (N % 32 == 0);
+        return (env::enable_tf32() || x.dtype() != float32) &&
+            (N >= 4096) && (K >= 1280) && (N % 32 == 0);
       }
       // Below 2048, nvfp4 with few rows is faster on qmv_wide, which runs for
       // M < 8 or M * N < 16384.

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <fmt/format.h>
+#include <functional>
 
 #include "mlx/array.h"
 #include "mlx/backend/metal/device.h"
@@ -312,6 +313,12 @@ MTL::ComputePipelineState* get_quantized_kernel(
     const std::string& template_def,
     const std::string& mode);
 
+MTL::ComputePipelineState* get_quantized_kernel(
+    metal::Device& d,
+    const std::string& kernel_name,
+    const std::function<std::string()>& template_def_fn,
+    const std::string& mode);
+
 MTL::ComputePipelineState* get_gather_qmm_kernel(
     metal::Device& d,
     const std::string& kernel_name,
@@ -397,6 +404,12 @@ MTL::ComputePipelineState* get_qmm_nax_kernel(
     metal::Device& d,
     const std::string& kernel_name,
     const std::string& template_def,
+    const std::string& mode);
+
+MTL::ComputePipelineState* get_qmm_nax_kernel(
+    metal::Device& d,
+    const std::string& kernel_name,
+    const std::function<std::string()>& template_def_fn,
     const std::string& mode);
 
 MTL::ComputePipelineState* get_gather_qmm_nax_kernel(

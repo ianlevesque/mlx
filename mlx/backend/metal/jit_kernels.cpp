@@ -1052,7 +1052,7 @@ MTL::ComputePipelineState* get_fft_twiddle_kernel(
 MTL::ComputePipelineState* get_quantized_kernel(
     metal::Device& d,
     const std::string& kernel_name,
-    const std::string& template_def,
+    const std::function<std::string()>& template_def_fn,
     const std::string& mode) {
   const auto& lib_name = kernel_name;
   auto lib = d.get_library(lib_name, [&]() {
@@ -1063,10 +1063,19 @@ MTL::ComputePipelineState* get_quantized_kernel(
         metal::gemm(),
         metal::quantized_utils(),
         (mode == "affine") ? metal::quantized() : metal::fp_quantized(),
-        template_def);
+        template_def_fn());
     return kernel_source;
   });
   return d.get_kernel(kernel_name, lib);
+}
+
+MTL::ComputePipelineState* get_quantized_kernel(
+    metal::Device& d,
+    const std::string& kernel_name,
+    const std::string& template_def,
+    const std::string& mode) {
+  return get_quantized_kernel(
+      d, kernel_name, [&]() { return template_def; }, mode);
 }
 
 MTL::ComputePipelineState* get_gather_qmm_kernel(
@@ -1275,7 +1284,7 @@ MTL::ComputePipelineState* get_steel_gemm_thin_nax_kernel(
 MTL::ComputePipelineState* get_qmm_nax_kernel(
     metal::Device& d,
     const std::string& kernel_name,
-    const std::string& template_def,
+    const std::function<std::string()>& template_def_fn,
     const std::string& mode) {
   const auto& lib_name = kernel_name;
   auto lib = d.get_library(lib_name, [&]() {
@@ -1286,10 +1295,19 @@ MTL::ComputePipelineState* get_qmm_nax_kernel(
         metal::gemm_nax(),
         metal::quantized_utils(),
         (mode == "affine") ? metal::quantized_nax() : metal::fp_quantized_nax(),
-        template_def);
+        template_def_fn());
     return kernel_source;
   });
   return d.get_kernel(kernel_name, lib);
+}
+
+MTL::ComputePipelineState* get_qmm_nax_kernel(
+    metal::Device& d,
+    const std::string& kernel_name,
+    const std::string& template_def,
+    const std::string& mode) {
+  return get_qmm_nax_kernel(
+      d, kernel_name, [&]() { return template_def; }, mode);
 }
 
 MTL::ComputePipelineState* get_gather_qmm_nax_kernel(
