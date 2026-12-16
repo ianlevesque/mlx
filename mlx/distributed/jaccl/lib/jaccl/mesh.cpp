@@ -5,6 +5,7 @@
 #include "jaccl/types.h"
 
 #include <algorithm>
+#include <cstring>
 #include <ranges>
 
 namespace jaccl {
@@ -205,6 +206,61 @@ void MeshGroup::all_min(
 void MeshGroup::all_gather(const void* input, void* output, size_t n_bytes) {
   auto in_ptr = static_cast<const char*>(input);
   auto out_ptr = static_cast<char*>(output);
+  int64_t total_b = static_cast<int64_t>(n_bytes);
+  if (size_ == 2 && n_wires_ >= 2 && n_wires_ <= MESH_2RANK_MAX_FAST_WIRES &&
+      n_bytes >= MESH_2RANK_DUAL_WIRE_MIN_BYTES && total_b >= n_wires_) {
+    int64_t per_wire = (total_b + n_wires_ - 1) / n_wires_;
+    int64_t off[MESH_2RANK_MAX_FAST_WIRES];
+    int64_t cnt[MESH_2RANK_MAX_FAST_WIRES];
+    int active_wires = 0;
+    bool ok = true;
+    for (int w = 0; w < n_wires_; w++) {
+      int64_t o = std::min(total_b, w * per_wire);
+      int64_t c = std::min(per_wire, total_b - o);
+      if (c <= 0) {
+        break;
+      }
+      if (!meshes_[w].can_single_chunk_2rank(static_cast<size_t>(c))) {
+        ok = false;
+        break;
+      }
+      off[active_wires] = o;
+      cnt[active_wires] = c;
+      active_wires++;
+    }
+    if (ok && active_wires >= 2) {
+      MeshImpl::Pending2RankSlice st[MESH_2RANK_MAX_FAST_WIRES];
+      bool done[MESH_2RANK_MAX_FAST_WIRES] = {false};
+      for (int w = 0; w < active_wires; w++) {
+        st[w] = meshes_[w].prepare_recv_2rank(static_cast<size_t>(cnt[w]));
+      }
+      for (int w = 0; w < active_wires; w++) {
+        meshes_[w].stage_and_send_2rank(st[w], in_ptr + off[w]);
+      }
+      char* our_out = out_ptr + static_cast<size_t>(rank_) * n_bytes;
+      if (in_ptr != our_out) {
+        std::memmove(our_out, in_ptr, n_bytes);
+      }
+      char* peer_out = out_ptr + static_cast<size_t>(1 - rank_) * n_bytes;
+      int remaining = active_wires;
+      while (remaining > 0) {
+        for (int w = 0; w < active_wires; w++) {
+          if (!done[w] && meshes_[w].poll_recv_ready_2rank(st[w])) {
+            std::memcpy(
+                peer_out + off[w],
+                meshes_[w].recv_data_2rank(st[w]),
+                static_cast<size_t>(cnt[w]));
+            done[w] = true;
+            remaining--;
+          }
+        }
+      }
+      for (int w = 0; w < active_wires; w++) {
+        meshes_[w].drain_2rank(st[w]);
+      }
+      return;
+    }
+  }
   split_wires(n_bytes, n_bytes, [&](int w, int64_t offset, int64_t n) {
     meshes_[w].all_gather(in_ptr + offset, out_ptr + offset, n, n_bytes);
   });
@@ -259,6 +315,59 @@ void MeshGroup::all_reduce(
   auto in_ptr = static_cast<const T*>(input);
   auto out_ptr = static_cast<T*>(output);
   int64_t count = n_bytes / sizeof(T);
+  if (size_ == 2 && n_wires_ >= 2 && n_wires_ <= MESH_2RANK_MAX_FAST_WIRES &&
+      n_bytes >= MESH_2RANK_DUAL_WIRE_MIN_BYTES && count >= n_wires_) {
+    int64_t per_wire = (count + n_wires_ - 1) / n_wires_;
+    int64_t off[MESH_2RANK_MAX_FAST_WIRES];
+    int64_t cnt[MESH_2RANK_MAX_FAST_WIRES];
+    int active_wires = 0;
+    bool ok = true;
+    for (int w = 0; w < n_wires_; w++) {
+      int64_t o = std::min(count, w * per_wire);
+      int64_t c = std::min(per_wire, count - o);
+      if (c <= 0) {
+        break;
+      }
+      if (!meshes_[w].can_single_chunk_2rank(
+              static_cast<size_t>(c) * sizeof(T))) {
+        ok = false;
+        break;
+      }
+      off[active_wires] = o;
+      cnt[active_wires] = c;
+      active_wires++;
+    }
+    if (ok && active_wires >= 2) {
+      MeshImpl::Pending2RankSlice st[MESH_2RANK_MAX_FAST_WIRES];
+      bool done[MESH_2RANK_MAX_FAST_WIRES] = {false};
+      for (int w = 0; w < active_wires; w++) {
+        st[w] = meshes_[w].prepare_recv_2rank(
+            static_cast<size_t>(cnt[w]) * sizeof(T));
+      }
+      for (int w = 0; w < active_wires; w++) {
+        meshes_[w].stage_and_send_2rank(
+            st[w], reinterpret_cast<const char*>(in_ptr + off[w]));
+      }
+      int remaining = active_wires;
+      while (remaining > 0) {
+        for (int w = 0; w < active_wires; w++) {
+          if (!done[w] && meshes_[w].poll_recv_ready_2rank(st[w])) {
+            meshes_[w].reduce_2rank(
+                st[w],
+                out_ptr + off[w],
+                static_cast<size_t>(cnt[w]),
+                reduce_op);
+            done[w] = true;
+            remaining--;
+          }
+        }
+      }
+      for (int w = 0; w < active_wires; w++) {
+        meshes_[w].drain_2rank(st[w]);
+      }
+      return;
+    }
+  }
   split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
     if (size_ > 2 && n * sizeof(T) > 32 * 1024) {
       // Large messages are bandwidth bound so use the reduce scatter + all

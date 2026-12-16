@@ -14,6 +14,8 @@ constexpr int MESH_MAX_PEERS = 8;
 constexpr int MESH_PIPELINE = 2;
 constexpr int64_t MAX_BUFFER_SIZE = FRAME_SIZE * (1 << (BUFFER_SIZES - 1));
 constexpr size_t MESH_MULTI_WIRE_MIN_BYTES = 256 * 1024;
+constexpr size_t MESH_2RANK_DUAL_WIRE_MIN_BYTES = 16 * 1024;
+constexpr int MESH_2RANK_MAX_FAST_WIRES = 4;
 constexpr size_t WIDE_BUFFER_SIZE = 1920 * 1024;
 constexpr size_t WIDE_MIN_BYTES = MAX_BUFFER_SIZE + 1;
 constexpr size_t TB5_MAX_POSTED_RECV_BYTES = 4 * 1024 * 1024;
@@ -42,6 +44,81 @@ class MeshImpl {
             std::make_unique<char[]>(MESH_PIPELINE * MAX_BUFFER_SIZE)) {}
 
   MeshImpl() : rank_(0), size_(1) {}
+
+  struct Pending2RankSlice {
+    int sz{0};
+    size_t actual_b{0};
+    size_t wire_b{0};
+    int in_flight{0};
+    bool recv_done{false};
+  };
+
+  bool can_single_chunk_2rank(size_t slice_bytes) const {
+    if (size_ != 2 || slice_bytes == 0) {
+      return false;
+    }
+    if (supports_large_rdma_buffers()) {
+      return slice_bytes <= WIDE_BUFFER_SIZE;
+    }
+    return slice_bytes <= static_cast<size_t>(FRAME_SIZE);
+  }
+
+  Pending2RankSlice prepare_recv_2rank(size_t actual_b) {
+    auto [sz, buffer_size] = select_buffer(actual_b, /*scatter=*/false);
+    size_t wire_b = wire_length(sz, actual_b, buffer_size);
+    post_recv_all(sz, 0, wire_b);
+    return Pending2RankSlice{sz, actual_b, wire_b, 1, false};
+  }
+
+  void stage_and_send_2rank(Pending2RankSlice& st, const char* src) {
+    copy_padded(
+        send_buffer(st.sz, 0).begin<char>(), src, st.actual_b, st.wire_b);
+    post_send_all(st.sz, 0, st.wire_b);
+    st.in_flight += 1;
+  }
+
+  bool poll_recv_ready_2rank(Pending2RankSlice& st) {
+    if (st.recv_done) {
+      return true;
+    }
+    ibv_wc wc[2];
+    int n = poll(connections_, 2, wc);
+    for (int i = 0; i < n; i++) {
+      st.in_flight--;
+      if ((wc[i].wr_id >> 16) == RECV_WR) {
+        st.recv_done = true;
+      }
+    }
+    return st.recv_done;
+  }
+
+  template <typename T, typename ReduceOp>
+  void reduce_2rank(
+      const Pending2RankSlice& st,
+      T* out,
+      size_t elems,
+      ReduceOp reduce_op) {
+    int peer = 1 - rank_;
+    const T* send_buf = send_buffer(st.sz, 0).begin<T>();
+    const T* recv_buf = recv_buffer(st.sz, 0, peer).begin<T>();
+    if (rank_ == 0) {
+      reduce_op(send_buf, recv_buf, out, elems);
+    } else {
+      reduce_op(recv_buf, send_buf, out, elems);
+    }
+  }
+
+  const char* recv_data_2rank(const Pending2RankSlice& st) {
+    return recv_buffer(st.sz, 0, 1 - rank_).begin<char>();
+  }
+
+  void drain_2rank(Pending2RankSlice& st) {
+    while (st.in_flight > 0) {
+      ibv_wc wc[2];
+      int n = poll(connections_, 2, wc);
+      st.in_flight -= n;
+    }
+  }
 
   template <typename T, typename ReduceOp>
   void all_reduce(const T* in, T* out, int64_t size, ReduceOp reduce_op) {
